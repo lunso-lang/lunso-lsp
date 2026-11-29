@@ -469,7 +469,7 @@ class TestLunsoLsp(unittest.TestCase):
             })
             def_field = read_msg(proc.stdout)["result"]
             self.assertTrue(def_field["uri"].endswith("/std/collections.lunso"))
-            self.assertEqual(def_field["range"]["start"]["line"], 29)
+            self.assertEqual(def_field["range"]["start"]["line"], 38)
 
             # 8d. documentSymbol
             send({
