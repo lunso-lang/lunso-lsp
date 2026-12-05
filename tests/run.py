@@ -12,8 +12,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
 LSP_BIN = ROOT / "build" / "lunso-lsp"
-LUNSO_BIN = ROOT.parent / "lunsoc" / "build" / "lunsoc"
-STD_DIR = ROOT.parent / "lunsoc" / "std"
+LUNSO_BIN = Path(os.environ.get("LUNSO") or (ROOT.parent / "lunsoc" / "build" / "lunsoc"))
+STD_DIR = Path(os.environ.get("LUNSO_STD") or (ROOT.parent / "lunsoc" / "std"))
 
 
 def encode_msg(payload: dict) -> bytes:

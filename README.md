@@ -1,6 +1,6 @@
 # lunso-lsp
 
-Language Server Protocol (LSP) server for the Lunso programming language, written in Lunso (`>= 0.6.2`).
+Language Server Protocol (LSP) server for the Lunso programming language, written in Lunso (`>= 0.7.0`).
 
 ## Features
 
@@ -8,10 +8,15 @@ Language Server Protocol (LSP) server for the Lunso programming language, writte
 - `textDocument/hover`
 - `textDocument/definition`
 - `textDocument/completion`
+- `textDocument/documentSymbol`
+- `textDocument/signatureHelp`
 
-## Build & Test
+## Install
+
+Download a prebuilt binary from [GitHub Releases](https://github.com/lunso-lang/lunso-lsp/releases) or build from source:
 
 ```sh
 make
 make test
+sudo make install
 ```
