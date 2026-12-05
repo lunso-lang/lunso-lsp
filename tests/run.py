@@ -469,7 +469,7 @@ class TestLunsoLsp(unittest.TestCase):
             })
             def_field = read_msg(proc.stdout)["result"]
             self.assertTrue(def_field["uri"].endswith("/std/collections.lunso"))
-            self.assertEqual(def_field["range"]["start"]["line"], 38)
+            self.assertEqual(def_field["range"]["start"]["line"], 39)
 
             # 8d. documentSymbol
             send({
@@ -588,6 +588,124 @@ class TestLunsoLsp(unittest.TestCase):
             self.assertIn("*", comp_imp)
 
             send({"jsonrpc": "2.0", "id": 7, "method": "shutdown", "params": None})
+            self.assertIsNone(read_msg(proc.stdout)["result"])
+            send({"jsonrpc": "2.0", "method": "exit", "params": None})
+            proc.stdin.close()
+            proc.stdout.close()
+            proc.stderr.close()
+            self.assertEqual(proc.wait(timeout=5), 0)
+
+    def test_v070_enum_methods_lambdas_and_assoc_types(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            main_path = root / "main.lunso"
+            source = """trait Boxed {
+    type Item
+    fun get(self: *Self): Self.Item
+}
+
+enum Status {
+    Ok(i64),
+    Err,
+
+    fun code(self: *Status, add: i64): i64 {
+        match *self {
+            Status.Ok(v) => return v + add
+            Status.Err => return 0
+        }
+    }
+}
+
+fun main(): i32 {
+    var f = fun(x: i64): i64 { return x + 1 }
+    var s = Status.Ok(f(10))
+    var c = s.code(5)
+    return c as i32
+}
+"""
+            main_path.write_text(source, encoding="utf-8")
+            uri = main_path.as_uri()
+            env = os.environ.copy()
+            env["LUNSO_STD"] = str(STD_DIR)
+            proc = subprocess.Popen(
+                [str(LSP_BIN)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+            assert proc.stdin is not None and proc.stdout is not None
+
+            def send(msg: dict) -> None:
+                proc.stdin.write(encode_msg(msg))
+                proc.stdin.flush()
+
+            send({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"processId": None, "rootUri": root.as_uri(), "capabilities": {}},
+            })
+            _init = read_msg(proc.stdout)
+            send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+            send({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "languageId": "lunso", "version": 1, "text": source}},
+            })
+            # Diagnostics on valid v0.7.0 code should be empty
+            diag = read_msg(proc.stdout)
+            self.assertEqual(diag["params"]["diagnostics"], [])
+
+            # documentSymbol: `code` is Method (6), lambda is excluded
+            send({"jsonrpc": "2.0", "id": 2, "method": "textDocument/documentSymbol", "params": {"textDocument": {"uri": uri}}})
+            sym_list = read_msg(proc.stdout)["result"]
+            sym_map = {s["name"]: s["kind"] for s in sym_list}
+            self.assertEqual(sym_map.get("code"), 6)
+            self.assertEqual(sym_map.get("get"), 6)
+            self.assertIn("Boxed", sym_map)
+            self.assertIn("Status", sym_map)
+            self.assertIn("main", sym_map)
+            self.assertEqual(len(sym_list), 5)
+
+            # Hover on `s.code(5)` (line 20: `    var c = s.code(5)`)
+            send({"jsonrpc": "2.0", "id": 3, "method": "textDocument/hover", "params": {"textDocument": {"uri": uri}, "position": {"line": 20, "character": 15}}})
+            hv = read_msg(proc.stdout)["result"]
+            self.assertIn("code(self: *Status, add: i64): i64", hv["contents"]["value"])
+
+            # Definition on `s.code(5)` jumps to line 9 (`    fun code(...)`)
+            send({"jsonrpc": "2.0", "id": 4, "method": "textDocument/definition", "params": {"textDocument": {"uri": uri}, "position": {"line": 20, "character": 15}}})
+            df = read_msg(proc.stdout)["result"]
+            self.assertEqual(df["range"]["start"]["line"], 9)
+
+            # Signature help on `s.code(` (line 20, char 19) skips `&self`
+            send({"jsonrpc": "2.0", "id": 6, "method": "textDocument/signatureHelp", "params": {"textDocument": {"uri": uri}, "position": {"line": 20, "character": 19}}})
+            sig = read_msg(proc.stdout)["result"]
+            self.assertEqual(len(sig["signatures"]), 1)
+            self.assertEqual(len(sig["signatures"][0]["parameters"]), 1)
+            self.assertIn("add: i64", sig["signatures"][0]["parameters"][0]["label"])
+
+            # Top-level completion inside `main` does not leak enum/trait methods or lambdas
+            send({"jsonrpc": "2.0", "id": 7, "method": "textDocument/completion", "params": {"textDocument": {"uri": uri}, "position": {"line": 21, "character": 4}}})
+            comp_top = {item["label"] for item in read_msg(proc.stdout)["result"]}
+            self.assertIn("main", comp_top)
+            self.assertIn("Status", comp_top)
+            self.assertNotIn("code", comp_top)
+            self.assertNotIn("get", comp_top)
+
+            # didChange with `var d = s.` and test enum dot-completion
+            source_dot = source.replace("    return c as i32", "    var d = s.\n    return c as i32")
+            send({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didChange",
+                "params": {"textDocument": {"uri": uri, "version": 2}, "contentChanges": [{"text": source_dot}]},
+            })
+            _diag2 = read_msg(proc.stdout)
+            send({"jsonrpc": "2.0", "id": 5, "method": "textDocument/completion", "params": {"textDocument": {"uri": uri}, "position": {"line": 21, "character": 14}}})
+            comp_enum_dot = {item["label"] for item in read_msg(proc.stdout)["result"]}
+            self.assertEqual(comp_enum_dot, {"code"})
+
+            send({"jsonrpc": "2.0", "id": 8, "method": "shutdown", "params": None})
             self.assertIsNone(read_msg(proc.stdout)["result"])
             send({"jsonrpc": "2.0", "method": "exit", "params": None})
             proc.stdin.close()

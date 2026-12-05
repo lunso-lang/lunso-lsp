@@ -10,6 +10,7 @@ import frontend.ast { AstData }
 import frontend.modules
 import frontend.parser
 import frontend.sema
+import frontend.sema.check as sema_check
 
 pub struct Document {
     uri: []u8
@@ -188,7 +189,7 @@ fun run_frontend_text(arena: *mem.Arena, ws: *Workspace, doc: *Document, src_tex
         return false
     }
     var serr: sema.SemaError
-    if !sema.check(arena, &prog.tree, sem, &serr) {
+    if !sema_check.check(arena, &prog.tree, sem, &serr) {
         var duri: []u8
         var dline: u64 = 0
         var dcol: u64 = 0
@@ -243,6 +244,14 @@ fun sanitize_source(arena: *mem.Arena, src: []u8, cursor_off: u32, strip_cursor_
             }
             if p > line_start && buf[p - 1] == '.' {
                 buf[p - 1] = ' '
+            }
+        } else if is_cursor_line && len(trimmed) > 0 && trimmed[len(trimmed) - 1] == '.' {
+            var k = raw_end - 1
+            for k > line_start && (buf[k] == ' ' || buf[k] == '\t') {
+                k -= 1
+            }
+            if buf[k] == '.' {
+                buf[k] = ' '
             }
         } else if len(trimmed) > 0 && trimmed[len(trimmed) - 1] == '.' {
             blank_line = true
@@ -487,10 +496,30 @@ fun format_fn_sig(arena: *mem.Arena, tree: *ast.Ast, sem: *sema.Sema, fn_idx: u3
     return buf.as_slice()
 }
 
+fun is_top_level_fn(f: ast.AstFunction): bool {
+    return !f.is_lambda && f.owner_struct == (~0 as u32) && f.owner_enum == (~0 as u32) && f.owner_trait == (~0 as u32)
+}
+
+fun is_method_fn(f: ast.AstFunction): bool {
+    return f.owner_struct != (~0 as u32) || f.owner_enum != (~0 as u32) || f.owner_trait != (~0 as u32)
+}
+
+fun enum_decl_from_type(tree: *ast.Ast, sem: *sema.Sema, t: sema.SemaType, out_enum_decl: *u32): bool {
+    if t.kind == sema.TypeKind.TaggedUnion && (t.record as u64) < sem.unions.len {
+        *out_enum_decl = sem.unions.data[t.record as i64].declaration
+        return true
+    }
+    if t.kind != sema.TypeKind.Struct && t.kind != sema.TypeKind.TaggedUnion && t.record != 0 && ((t.record - 1) as u64) < tree.enums.len {
+        *out_enum_decl = t.record - 1
+        return true
+    }
+    return false
+}
+
 fun find_module_decl(tree: *ast.Ast, mod_idx: u32, name: []u8, only_pub: bool, out: *ast.AstBinding): bool {
     var fns = tree.functions.as_slice()
     for var i: i64 = 0; i < len(fns); i += 1 {
-        if fns[i].owner_struct == (~0 as u32) && fns[i].module == mod_idx && (!only_pub || fns[i].public) && str.equals(span_text(tree, fns[i].name), name) {
+        if is_top_level_fn(fns[i]) && fns[i].module == mod_idx && (!only_pub || fns[i].public) && str.equals(span_text(tree, fns[i].name), name) {
             *out = ast.AstBinding { name: name, index: i as u32, offset: fns[i].name.offset, kind: ast.AstBindingKind.Function }
             return true
         }
@@ -765,7 +794,7 @@ fun sema_node_at(sem: *sema.Sema, fn_idx: i64, fn_first: u32, nid: u32): *sema.S
 
 fun find_member_node_at(prog: *modules.ModuleProgram, sem: *sema.Sema, fn_idx: i64,
                         cursor_off: u32, word: []u8, out_struct_type: *sema.SemaType,
-                        out_struct_decl: *u32): bool {
+                        out_struct_decl: *u32, out_enum_decl: *u32): bool {
     if fn_idx < 0 || (fn_idx as u64) >= prog.tree.functions.len {
         return false
     }
@@ -788,6 +817,14 @@ fun find_member_node_at(prog: *modules.ModuleProgram, sem: *sema.Sema, fn_idx: i
                         if bt.kind == sema.TypeKind.Struct && (bt.record as u64) < sem.records.len {
                             *out_struct_type = bt
                             *out_struct_decl = sem.records.data[bt.record as i64].declaration
+                            *out_enum_decl = ~0 as u32
+                            return true
+                        }
+                        var edecl: u32 = ~0 as u32
+                        if enum_decl_from_type(tree, sem, bt, &edecl) {
+                            *out_struct_type = bt
+                            *out_struct_decl = ~0 as u32
+                            *out_enum_decl = edecl
                             return true
                         }
                         if fdecl.owner_struct != (~0 as u32) {
@@ -796,6 +833,20 @@ fun find_member_node_at(prog: *modules.ModuleProgram, sem: *sema.Sema, fn_idx: i
                                     if str.equals(span_text(tree, ast.Span { offset: nodes[m.base as i64].pos, length: blen }), "self") {
                                         *out_struct_type = sema.empty_type()
                                         *out_struct_decl = fdecl.owner_struct
+                                        *out_enum_decl = ~0 as u32
+                                        return true
+                                    }
+                                }
+                                else => {}
+                            }
+                        }
+                        if fdecl.owner_enum != (~0 as u32) {
+                            match nodes[m.base as i64].data {
+                                AstData.Identifier(blen) => {
+                                    if str.equals(span_text(tree, ast.Span { offset: nodes[m.base as i64].pos, length: blen }), "self") {
+                                        *out_struct_type = sema.empty_type()
+                                        *out_struct_decl = ~0 as u32
+                                        *out_enum_decl = fdecl.owner_enum
                                         return true
                                     }
                                 }
@@ -836,6 +887,17 @@ fun find_struct_method(tree: *ast.Ast, struct_decl: u32, method_name: []const u8
     var fns = tree.functions.as_slice()
     for var i: i64 = 0; i < len(fns); i += 1 {
         if fns[i].owner_struct == struct_decl && str.equals(span_text(tree, fns[i].name), method_name) {
+            *out_fn_idx = i as u32
+            return true
+        }
+    }
+    return false
+}
+
+fun find_enum_method(tree: *ast.Ast, enum_decl: u32, method_name: []const u8, out_fn_idx: *u32): bool {
+    var fns = tree.functions.as_slice()
+    for var i: i64 = 0; i < len(fns); i += 1 {
+        if fns[i].owner_enum == enum_decl && str.equals(span_text(tree, fns[i].name), method_name) {
             *out_fn_idx = i as u32
             return true
         }
@@ -949,9 +1011,10 @@ pub fun document_symbols(arena: *mem.Arena, doc: *Document, out_syms: *Vec[DocSy
     }
     var fns = tree.functions.as_slice()
     for var i: i64 = 0; i < len(fns); i += 1 {
+        if fns[i].is_lambda { continue }
         var pos = ast.offset_to_pos(clean, fns[i].name.offset)
         var skind: i64 = 12
-        if fns[i].owner_struct != (~0 as u32) { skind = 6 }
+        if is_method_fn(fns[i]) { skind = 6 }
         var sym = DocSymbol {
             name: span_text(&tree, fns[i].name),
             kind: skind,
@@ -1026,7 +1089,7 @@ pub fun definition(arena: *mem.Arena, ws: *Workspace, doc: *Document, line0: u64
     }
     var prog: modules.ModuleProgram
     var sem: sema.Sema
-    var ok = run_best_effort(arena, ws, doc, local_off, true, &prog, &sem)
+    var ok = run_best_effort(arena, ws, doc, local_off, false, &prog, &sem)
     if prog.tree.modules.len == 0 {
         return false
     }
@@ -1035,7 +1098,8 @@ pub fun definition(arena: *mem.Arena, ws: *Workspace, doc: *Document, line0: u64
     if has_dot_before_word(doc.text, local_off) && fn_idx >= 0 {
         var st: sema.SemaType
         var sdecl_idx: u32 = ~0 as u32
-        if find_member_node_at(&prog, &sem, fn_idx, local_off, word, &st, &sdecl_idx) {
+        var edecl_idx: u32 = ~0 as u32
+        if find_member_node_at(&prog, &sem, fn_idx, local_off, word, &st, &sdecl_idx, &edecl_idx) {
             var foff: u32 = 0
             var ftype: sema.SemaType
             if st.kind == sema.TypeKind.Struct && find_struct_field(&prog.tree, &sem, st, word, &foff, &ftype) {
@@ -1044,6 +1108,10 @@ pub fun definition(arena: *mem.Arena, ws: *Workspace, doc: *Document, line0: u64
             }
             var mfn: u32 = 0
             if sdecl_idx != (~0 as u32) && find_struct_method(&prog.tree, sdecl_idx, word, &mfn) {
+                offset_to_lsp(arena, &prog, doc, prog.tree.functions.data[mfn as i64].name.offset, out_uri, out_line, out_col)
+                return true
+            }
+            if edecl_idx != (~0 as u32) && find_enum_method(&prog.tree, edecl_idx, word, &mfn) {
                 offset_to_lsp(arena, &prog, doc, prog.tree.functions.data[mfn as i64].name.offset, out_uri, out_line, out_col)
                 return true
             }
@@ -1088,7 +1156,7 @@ pub fun hover(arena: *mem.Arena, ws: *Workspace, doc: *Document, line0: u64, col
     }
     var prog: modules.ModuleProgram
     var sem: sema.Sema
-    var ok = run_best_effort(arena, ws, doc, local_off, true, &prog, &sem)
+    var ok = run_best_effort(arena, ws, doc, local_off, false, &prog, &sem)
     if prog.tree.modules.len == 0 {
         return false
     }
@@ -1097,7 +1165,8 @@ pub fun hover(arena: *mem.Arena, ws: *Workspace, doc: *Document, line0: u64, col
     if has_dot_before_word(doc.text, local_off) && fn_idx >= 0 {
         var st: sema.SemaType
         var sdecl_idx: u32 = ~0 as u32
-        if find_member_node_at(&prog, &sem, fn_idx, local_off, word, &st, &sdecl_idx) {
+        var edecl_idx: u32 = ~0 as u32
+        if find_member_node_at(&prog, &sem, fn_idx, local_off, word, &st, &sdecl_idx, &edecl_idx) {
             var foff: u32 = 0
             var ftype: sema.SemaType
             if st.kind == sema.TypeKind.Struct && find_struct_field(&prog.tree, &sem, st, word, &foff, &ftype) {
@@ -1107,6 +1176,11 @@ pub fun hover(arena: *mem.Arena, ws: *Workspace, doc: *Document, line0: u64, col
             }
             var mfn: u32 = 0
             if sdecl_idx != (~0 as u32) && find_struct_method(&prog.tree, sdecl_idx, word, &mfn) {
+                var desc = format_fn_sig(arena, &prog.tree, &sem, mfn)
+                *out_md = str.concat3(arena, "```lunso\n", desc, "\n```")
+                return true
+            }
+            if edecl_idx != (~0 as u32) && find_enum_method(&prog.tree, edecl_idx, word, &mfn) {
                 var desc = format_fn_sig(arena, &prog.tree, &sem, mfn)
                 *out_md = str.concat3(arena, "```lunso\n", desc, "\n```")
                 return true
@@ -1234,7 +1308,7 @@ fun add_module_file_symbols(arena: *mem.Arena, mod_file: []u8, include_star: boo
     }
     var fns = tree.functions.as_slice()
     for var i: i64 = 0; i < len(fns); i += 1 {
-        if fns[i].owner_struct == (~0 as u32) && fns[i].public {
+        if is_top_level_fn(fns[i]) && fns[i].public {
             var item = CompletionItem { label: span_text(&tree, fns[i].name), kind: 3, detail: line_slice_at(src, fns[i].name.offset) }
             out_items.push(&item)
         }
@@ -1440,7 +1514,8 @@ fun find_expr_before_dot(prog: *modules.ModuleProgram, sem: *sema.Sema, fn_idx: 
         t = sem.pointees.data[t.pointee as i64]
     }
     *out_type = t
-    return t.kind == sema.TypeKind.Struct
+    var edecl_idx: u32 = ~0 as u32
+    return t.kind == sema.TypeKind.Struct || enum_decl_from_type(tree, sem, t, &edecl_idx)
 }
 
 fun push_completion(out_items: *Vec[CompletionItem], prefix: []u8, item: CompletionItem) {
@@ -1500,7 +1575,7 @@ pub fun completion(arena: *mem.Arena, ws: *Workspace, doc: *Document, line0: u64
                 var tree = &prog.tree
                 var fns = tree.functions.as_slice()
                 for var i: i64 = 0; i < len(fns); i += 1 {
-                    if fns[i].owner_struct == (~0 as u32) && fns[i].module == target_mod && fns[i].public {
+                    if is_top_level_fn(fns[i]) && fns[i].module == target_mod && fns[i].public {
                         var sig = format_fn_sig(arena, tree, &sem, i as u32)
                         push_completion(out_items, typed_prefix, CompletionItem { label: span_text(tree, fns[i].name), kind: 3, detail: sig })
                     }
@@ -1559,31 +1634,44 @@ pub fun completion(arena: *mem.Arena, ws: *Workspace, doc: *Document, line0: u64
         if ok || sem.functions.len > 0 {
             var fn_idx = find_enclosing_fn(&prog.tree, local_off)
             var st: sema.SemaType
-            if find_expr_before_dot(&prog, &sem, fn_idx, dot_off, &st) && (st.record as u64) < sem.records.len {
-                var sr = &sem.records.data[st.record as i64]
-                var sdecl = prog.tree.structs.data[sr.declaration as i64]
-                var children = prog.tree.children.as_slice()
-                var nodes = prog.tree.nodes.as_slice()
-                for var i: u32 = 0; i < sdecl.fields.count; i += 1 {
-                    var fid = children[(sdecl.fields.first + i) as i64]
-                    var fn_node = nodes[fid as i64]
-                    var flen: u32 = 0
-                    match fn_node.data {
-                        AstData.Field(f) => flen = f.name_length
-                        else => {}
+            if find_expr_before_dot(&prog, &sem, fn_idx, dot_off, &st) {
+                if st.kind == sema.TypeKind.Struct && (st.record as u64) < sem.records.len {
+                    var sr = &sem.records.data[st.record as i64]
+                    var sdecl = prog.tree.structs.data[sr.declaration as i64]
+                    var children = prog.tree.children.as_slice()
+                    var nodes = prog.tree.nodes.as_slice()
+                    for var i: u32 = 0; i < sdecl.fields.count; i += 1 {
+                        var fid = children[(sdecl.fields.first + i) as i64]
+                        var fn_node = nodes[fid as i64]
+                        var flen: u32 = 0
+                        match fn_node.data {
+                            AstData.Field(f) => flen = f.name_length
+                            else => {}
+                        }
+                        var fname = span_text(&prog.tree, ast.Span { offset: fn_node.pos, length: flen })
+                        var det: []u8 = ""
+                        if (i as u64) < sr.fields.len {
+                            det = str.concat3(arena, fname, ": ", format_type(arena, &sem, sr.fields.data[i as i64].type_info, &prog.tree))
+                        }
+                        push_completion(out_items, typed_prefix, CompletionItem { label: fname, kind: 5, detail: det })
                     }
-                    var fname = span_text(&prog.tree, ast.Span { offset: fn_node.pos, length: flen })
-                    var det: []u8 = ""
-                    if (i as u64) < sr.fields.len {
-                        det = str.concat3(arena, fname, ": ", format_type(arena, &sem, sr.fields.data[i as i64].type_info, &prog.tree))
+                    var fns = prog.tree.functions.as_slice()
+                    for var i: i64 = 0; i < len(fns); i += 1 {
+                        if fns[i].owner_struct == sr.declaration && (fns[i].public || fns[i].module == 0) {
+                            var sig = format_fn_sig(arena, &prog.tree, &sem, i as u32)
+                            push_completion(out_items, typed_prefix, CompletionItem { label: span_text(&prog.tree, fns[i].name), kind: 2, detail: sig })
+                        }
                     }
-                    push_completion(out_items, typed_prefix, CompletionItem { label: fname, kind: 5, detail: det })
-                }
-                var fns = prog.tree.functions.as_slice()
-                for var i: i64 = 0; i < len(fns); i += 1 {
-                    if fns[i].owner_struct == sr.declaration && (fns[i].public || fns[i].module == 0) {
-                        var sig = format_fn_sig(arena, &prog.tree, &sem, i as u32)
-                        push_completion(out_items, typed_prefix, CompletionItem { label: span_text(&prog.tree, fns[i].name), kind: 2, detail: sig })
+                } else {
+                    var edecl_idx: u32 = ~0 as u32
+                    if enum_decl_from_type(&prog.tree, &sem, st, &edecl_idx) {
+                        var fns = prog.tree.functions.as_slice()
+                        for var i: i64 = 0; i < len(fns); i += 1 {
+                            if fns[i].owner_enum == edecl_idx && (fns[i].public || fns[i].module == 0) {
+                                var sig = format_fn_sig(arena, &prog.tree, &sem, i as u32)
+                                push_completion(out_items, typed_prefix, CompletionItem { label: span_text(&prog.tree, fns[i].name), kind: 2, detail: sig })
+                            }
+                        }
                     }
                 }
             }
@@ -1608,7 +1696,7 @@ pub fun completion(arena: *mem.Arena, ws: *Workspace, doc: *Document, line0: u64
 
     var fns = tree.functions.as_slice()
     for var i: i64 = 0; i < len(fns); i += 1 {
-        if fns[i].owner_struct == (~0 as u32) && fns[i].module == 0 {
+        if is_top_level_fn(fns[i]) && fns[i].module == 0 {
             var sig = format_fn_sig(arena, tree, &sem, i as u32)
             push_completion(out_items, typed_prefix, CompletionItem { label: span_text(tree, fns[i].name), kind: 3, detail: sig })
         }
@@ -1865,8 +1953,15 @@ pub fun signature_help(arena: *mem.Arena, ws: *Workspace, doc: *Document, line0:
         if wstart > 0 && src[wstart - 1] == '.' {
             var fn_idx = find_enclosing_fn(&prog.tree, local_off)
             var st: sema.SemaType
-            if find_expr_before_dot(&prog, &sem, fn_idx, (wstart - 1) as u32, &st) && (st.record as u64) < sem.records.len {
-                find_struct_method(&prog.tree, sem.records.data[st.record as i64].declaration, word, &fn_target)
+            if find_expr_before_dot(&prog, &sem, fn_idx, (wstart - 1) as u32, &st) {
+                if st.kind == sema.TypeKind.Struct && (st.record as u64) < sem.records.len {
+                    find_struct_method(&prog.tree, sem.records.data[st.record as i64].declaration, word, &fn_target)
+                } else {
+                    var edecl_idx: u32 = ~0 as u32
+                    if enum_decl_from_type(&prog.tree, &sem, st, &edecl_idx) {
+                        find_enum_method(&prog.tree, edecl_idx, word, &fn_target)
+                    }
+                }
             }
         }
     }
@@ -1893,8 +1988,8 @@ pub fun signature_help(arena: *mem.Arena, ws: *Workspace, doc: *Document, line0:
             if k == len(inner) || (inner[k] == ',' && bdepth == 0) {
                 var pstr = str.trim(inner[pstart..k])
                 if len(pstr) > 0 {
-                    if fdecl.owner_struct != (~0 as u32) && pstart == 0 {
-                        // Skip implicit self parameter for struct method calls.
+                    if is_method_fn(fdecl) && pstart == 0 {
+                        // Skip implicit self parameter for struct/enum method calls.
                     } else {
                         out.params.push_value(pstr)
                     }
